@@ -40,10 +40,11 @@ ${BOLD}Arguments:${RESET}
 
 ${BOLD}Options:${RESET}
   -s, --service <name>    Docker service/container name to target (default: odoo)
+  -c, --compact           Compact report: OS, hostname, RAM, container info, addon repos
   -o, --output <file>     Save the report to a plain-text file (ANSI codes stripped)
   -h, --help              Show this help
 
-${BOLD}What is collected:${RESET}
+${BOLD}What is collected (full report):${RESET}
   • Server: OS, kernel, CPU, RAM, disk
   • Docker Engine and Compose versions
   • Odoo container: image, ports, volumes, environment, resource limits
@@ -57,6 +58,7 @@ ${BOLD}What is collected:${RESET}
 ${BOLD}Examples:${RESET}
   arpol odoo describe my-server
   arpol odoo describe my-server --service odoo16
+  arpol odoo describe my-server --compact
   arpol odoo describe prod --output arch-prod.txt
 EOF
 }
@@ -65,11 +67,13 @@ odoo_describe() {
   local host=""
   local service_name="odoo"
   local output_file=""
+  local compact=0
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --service|-s) service_name="$2"; shift 2 ;;
       --output|-o)  output_file="$2";  shift 2 ;;
+      --compact|-c) compact=1;         shift ;;
       --help|-h)    _odoo_describe_usage; return 0 ;;
       -*)           error "Unknown option: $1"; exit 1 ;;
       *)            host="$1"; shift ;;
@@ -87,17 +91,23 @@ odoo_describe() {
   info "Checking SSH connection to '${host}'..."
   check_ssh_connection "$host"
   success "Connected to '${host}'"
-  info "Gathering Odoo architecture (service: ${BOLD}${service_name}${RESET})..."
+
+  local remote_script
+  if [[ $compact -eq 1 ]]; then
+    remote_script="$LIB_DIR/odoo_describe_compact.sh"
+    info "Gathering compact report (service: ${BOLD}${service_name}${RESET})..."
+  else
+    remote_script="$LIB_DIR/odoo_describe.sh"
+    info "Gathering full architecture report (service: ${BOLD}${service_name}${RESET})..."
+  fi
   echo ""
 
-  local remote_script="$LIB_DIR/odoo_describe.sh"
   if [[ ! -f "$remote_script" ]]; then
     error "Remote script not found: $remote_script"
     exit 1
   fi
 
   if [[ -n "$output_file" ]]; then
-    # Tee to screen + strip ANSI codes for the file
     ssh -o BatchMode=yes "$host" bash -s -- "$service_name" < "$remote_script" \
       | tee >(sed 's/\x1B\[[0-9;]*[mK]//g; s/\x1B\[[0-9;]*m//g' > "$output_file")
     echo ""
