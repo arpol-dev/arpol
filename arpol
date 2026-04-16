@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# arpol — ArPol professional CLI toolkit
+# https://github.com/arpol-dev/arpol
+
+set -euo pipefail
+
+ARPOL_VERSION="0.1.0"
+ARPOL_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+LIB_DIR="$ARPOL_DIR/lib"
+
+# shellcheck source=lib/utils.sh
+source "$LIB_DIR/utils.sh"
+
+usage() {
+  cat << EOF
+${BOLD}arpol${RESET} v${ARPOL_VERSION} — ArPol professional CLI toolkit
+
+${BOLD}Usage:${RESET}
+  arpol <command> [subcommand] [options]
+
+${BOLD}Commands:${RESET}
+  odoo    Inspect and manage Odoo services on remote servers
+
+${BOLD}Global options:${RESET}
+  -v, --version    Show version and exit
+  -h, --help       Show this help
+
+Run ${BOLD}arpol <command> --help${RESET} for command-specific help.
+EOF
+}
+
+case "${1:-}" in
+  odoo)
+    shift
+    # shellcheck source=lib/odoo.sh
+    source "$LIB_DIR/odoo.sh"
+    cmd_odoo "$@"
+    ;;
+  --version|-v)
+    echo "arpol v${ARPOL_VERSION}"
+    ;;
+  --help|-h|"")
+    usage
+    ;;
+  *)
+    error "Unknown command: '$1'"
+    usage >&2
+    exit 1
+    ;;
+esac
