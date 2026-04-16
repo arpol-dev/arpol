@@ -5,6 +5,12 @@ cmd_odoo() {
   local subcmd="${1:-}"
   case "$subcmd" in
     describe) shift; odoo_describe "$@" ;;
+    staging)
+      shift
+      # shellcheck source=lib/odoo_staging.sh
+      source "$LIB_DIR/odoo_staging.sh"
+      odoo_staging "$@"
+      ;;
     --help|-h|"") _odoo_usage ;;
     *)
       error "Unknown odoo subcommand: '$subcmd'"
@@ -23,6 +29,7 @@ ${BOLD}Usage:${RESET}
 
 ${BOLD}Subcommands:${RESET}
   describe <host>    Describe the complete Odoo installation on a remote SSH host
+  staging  <host>    Start a local neutralized staging instance from a remote server
 
 Run ${BOLD}arpol odoo <subcommand> --help${RESET} for details.
 EOF
