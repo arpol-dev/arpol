@@ -29,7 +29,8 @@ ${BOLD}Usage:${RESET}
 
 ${BOLD}Subcommands:${RESET}
   describe <host>    Describe the complete Odoo installation on a remote SSH host
-  staging  <host>    Start a local neutralized staging instance from a remote server
+  staging  <input>   Déploie en local une copie neutralisée d'un service Odoo distant
+                     <input> = alias SSH / FQDN / IP / sous-domaine (résolu via ~/.ssh/config)
 
 Run ${BOLD}arpol odoo <subcommand> --help${RESET} for details.
 EOF
@@ -46,7 +47,8 @@ ${BOLD}Arguments:${RESET}
   <ssh-host>              SSH host alias (from ~/.ssh/config) or user@hostname
 
 ${BOLD}Options:${RESET}
-  -s, --service <name>    Docker service/container name to target (default: odoo)
+  -s, --service <name>    Docker service/container name to target
+                          (default: tries 'odoo', then auto-detects if absent)
   -c, --compact           Compact report: OS, hostname, RAM, container info, addon repos
   -o, --output <file>     Save the report to a plain-text file (ANSI codes stripped)
   -h, --help              Show this help
@@ -72,7 +74,7 @@ EOF
 
 odoo_describe() {
   local host=""
-  local service_name="odoo"
+  local service_name=""
   local output_file=""
   local compact=0
 
@@ -100,12 +102,13 @@ odoo_describe() {
   success "Connected to '${host}'"
 
   local remote_script
+  local svc_label="${service_name:-${DIM}(auto-detect)${RESET}}"
   if [[ $compact -eq 1 ]]; then
     remote_script="$LIB_DIR/odoo_describe_compact.sh"
-    info "Gathering compact report (service: ${BOLD}${service_name}${RESET})..."
+    info "Gathering compact report (service: ${BOLD}${svc_label}${RESET})..."
   else
     remote_script="$LIB_DIR/odoo_describe.sh"
-    info "Gathering full architecture report (service: ${BOLD}${service_name}${RESET})..."
+    info "Gathering full architecture report (service: ${BOLD}${svc_label}${RESET})..."
   fi
   echo ""
 

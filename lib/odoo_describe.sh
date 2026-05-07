@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # odoo_describe.sh — Remote information gathering script for "arpol odoo describe"
 # This script is executed on the target server via SSH (bash -s).
-# Args: $1 = service/container name (default: odoo)
+# Args: $1 = service/container name (empty/absent → auto-detect)
 
 set -uo pipefail
 
-SERVICE_NAME="${1:-odoo}"
+SERVICE_NAME="${1:-}"
+SERVICE_EXPLICIT=0
+[[ -n "$SERVICE_NAME" ]] && SERVICE_EXPLICIT=1
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S %Z')
 
 # ── Formatting (hardcoded; output is consumed by the local terminal) ──────────
@@ -21,22 +23,59 @@ err()     { echo -e "  ${RD}✗${RS}  $*"; }
 indent()  { sed 's/^/    /'; }
 mask()    { echo "$1" | sed -E 's/(PASSWORD|SECRET|TOKEN|PASSWD|API_KEY|ENCRYPTION_KEY|ADMIN_PASSWD)=([^[:space:]]+)/\1=[REDACTED]/gi'; }
 
+# Run CMD, capture stdout; on failure show stderr as a warning on fd2 and return "N/A"
+_get() {
+  local _f _out
+  _f=$(mktemp 2>/dev/null) || _f="/tmp/arpol_get_$$"
+  if _out=$("$@" 2>"$_f"); then
+    rm -f "$_f"; printf '%s' "$_out"
+  else
+    local _e; _e=$(head -1 "$_f" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')
+    rm -f "$_f"
+    [[ -n "$_e" ]] && echo -e "  ${YL}⚠${RS}  ${_e}" >&2
+    printf 'N/A'
+  fi
+}
+
 echo -e "${B}# arpol odoo describe${RS}"
 echo    "# Host:      $(hostname -f 2>/dev/null || hostname)"
 echo    "# Generated: $TIMESTAMP"
-echo    "# Service:   $SERVICE_NAME"
 
-# ── Docker command (handle rootless / sudo setups) ────────────────────────────
-DOCKER_CMD="docker"
-if ! docker ps >/dev/null 2>&1; then
-  if sudo -n docker ps >/dev/null 2>&1; then
-    DOCKER_CMD="sudo docker"
-    warn "Running docker via sudo"
-  else
-    err "Cannot run docker — add your user to the 'docker' group or configure passwordless sudo."
+# ── compose (myc-manage) handles sudo/rootless automatically ─────────────────
+if ! command -v compose >/dev/null 2>&1; then
+  err "compose (myc-manage) not found on remote server"; exit 1
+fi
+DOCKER_CMD="docker"  # kept for docker inspect calls (mounts, env, labels, etc.)
+
+# ── Service auto-detection (when not explicitly provided) ────────────────────
+if [[ -z "$SERVICE_NAME" ]]; then SERVICE_NAME="odoo"; fi
+_CONTAINER_TEST=$(docker ps \
+  --filter "label=com.docker.compose.service=${SERVICE_NAME}" \
+  --format '{{.Names}}' 2>/dev/null | head -1)
+[[ -z "$_CONTAINER_TEST" ]] && _CONTAINER_TEST=$(docker ps --filter "name=${SERVICE_NAME}" \
+  --format '{{.Names}}' 2>/dev/null | head -1)
+
+if [[ -z "$_CONTAINER_TEST" && "$SERVICE_EXPLICIT" -eq 0 ]]; then
+  # Liste les services dont l'image contient "odoo" (insensible à la casse).
+  # docker inspect car {{index .Labels}} de docker ps est cassé en Docker < 24.
+  CANDIDATES=$(docker ps -q 2>/dev/null | while read -r cid; do
+    img=$(docker inspect "$cid" --format '{{.Config.Image}}' 2>/dev/null)
+    if echo "$img" | grep -qi 'odoo'; then
+      docker inspect "$cid" --format '{{index .Config.Labels "com.docker.compose.service"}}' 2>/dev/null
+    fi
+  done | grep -v '^$' | sort -u)
+  COUNT=$(printf '%s\n' "$CANDIDATES" | grep -c '^.\+$' || true)
+  if [[ "$COUNT" -eq 1 ]]; then
+    SERVICE_NAME="$CANDIDATES"
+    echo -e "  ${GR}✓${RS}  Service auto-détecté : ${B}${SERVICE_NAME}${RS}"
+  elif [[ "$COUNT" -gt 1 ]]; then
+    err "Plusieurs services Odoo détectés — précise --service parmi :"
+    while IFS= read -r c; do echo "    • $c"; done <<< "$CANDIDATES"
     exit 1
   fi
 fi
+
+echo    "# Service:   $SERVICE_NAME"
 
 # ════════════════════════════════════════════════════════════════════════════════
 section "SERVER"
@@ -71,9 +110,9 @@ df -h --output=target,size,used,avail,pcent 2>/dev/null \
 section "DOCKER ENGINE"
 # ════════════════════════════════════════════════════════════════════════════════
 
-DOCKER_VER=$($DOCKER_CMD version --format '{{.Server.Version}}' 2>/dev/null || echo "N/A")
-DOCKER_STORAGE=$($DOCKER_CMD info --format '{{.Driver}}' 2>/dev/null || echo "N/A")
-DOCKER_ROOT=$($DOCKER_CMD info --format '{{.DockerRootDir}}' 2>/dev/null || echo "N/A")
+DOCKER_VER=$(_get $DOCKER_CMD version --format '{{.Server.Version}}')
+DOCKER_STORAGE=$(_get $DOCKER_CMD info --format '{{.Driver}}')
+DOCKER_ROOT=$(_get $DOCKER_CMD info --format '{{.DockerRootDir}}')
 
 field "Version:"        "$DOCKER_VER"
 field "Storage driver:" "$DOCKER_STORAGE"
@@ -91,19 +130,25 @@ field "Docker Compose:" "$COMPOSE_VER $COMPOSE_TYPE"
 section "ODOO CONTAINER [${SERVICE_NAME}]"
 # ════════════════════════════════════════════════════════════════════════════════
 
-# Exact match first, then partial
-CONTAINER=$($DOCKER_CMD ps --filter "name=^${SERVICE_NAME}$" --format '{{.Names}}' 2>/dev/null | head -1)
+CONTAINER=$(docker ps \
+  --filter "label=com.docker.compose.service=${SERVICE_NAME}" \
+  --format '{{.Names}}' 2>/dev/null | head -1)
 [[ -z "$CONTAINER" ]] && \
-  CONTAINER=$($DOCKER_CMD ps --filter "name=${SERVICE_NAME}" --format '{{.Names}}' 2>/dev/null | head -1)
-
+  CONTAINER=$(docker ps --filter "name=${SERVICE_NAME}" \
+    --format '{{.Names}}' 2>/dev/null | head -1)
 if [[ -z "$CONTAINER" ]]; then
-  warn "No running container matching '${SERVICE_NAME}' — checking stopped containers..."
-  CONTAINER=$($DOCKER_CMD ps -a --filter "name=${SERVICE_NAME}" --format '{{.Names}}' 2>/dev/null | head -1)
+  warn "No running container for service '${SERVICE_NAME}' — checking stopped..."
+  CONTAINER=$(docker ps -a \
+    --filter "label=com.docker.compose.service=${SERVICE_NAME}" \
+    --format '{{.Names}}' 2>/dev/null | head -1)
+  [[ -z "$CONTAINER" ]] && \
+    CONTAINER=$(docker ps -a --filter "name=${SERVICE_NAME}" \
+      --format '{{.Names}}' 2>/dev/null | head -1)
   if [[ -z "$CONTAINER" ]]; then
     err "No container found (running or stopped) matching '${SERVICE_NAME}'"
     echo ""
-    echo "  Available containers:"
-    $DOCKER_CMD ps -a --format '  • {{.Names}} ({{.Image}}) — {{.Status}}' 2>/dev/null
+    echo "  Running containers:"
+    docker ps --format '  • {{.Names}} ({{.Image}}) — {{.Status}}' 2>/dev/null
     exit 0
   fi
   warn "Container is stopped: $CONTAINER"
@@ -111,11 +156,11 @@ fi
 
 field "Container:" "$CONTAINER"
 
-IMAGE=$($DOCKER_CMD inspect "$CONTAINER" --format '{{.Config.Image}}' 2>/dev/null || echo "N/A")
-IMAGE_ID=$($DOCKER_CMD inspect "$CONTAINER" --format '{{.Image}}' 2>/dev/null | cut -c1-19 || echo "N/A")
-STATUS=$($DOCKER_CMD inspect "$CONTAINER" --format '{{.State.Status}}' 2>/dev/null || echo "N/A")
-STARTED=$($DOCKER_CMD inspect "$CONTAINER" --format '{{.State.StartedAt}}' 2>/dev/null | cut -c1-10 || echo "N/A")
-RESTART=$($DOCKER_CMD inspect "$CONTAINER" --format '{{.HostConfig.RestartPolicy.Name}}' 2>/dev/null || echo "N/A")
+IMAGE=$(_get $DOCKER_CMD inspect "$CONTAINER" --format '{{.Config.Image}}')
+IMAGE_ID=$(_get $DOCKER_CMD inspect "$CONTAINER" --format '{{.Image}}' | cut -c1-19)
+STATUS=$(_get $DOCKER_CMD inspect "$CONTAINER" --format '{{.State.Status}}')
+STARTED=$(_get $DOCKER_CMD inspect "$CONTAINER" --format '{{.State.StartedAt}}' | cut -c1-10)
+RESTART=$(_get $DOCKER_CMD inspect "$CONTAINER" --format '{{.HostConfig.RestartPolicy.Name}}')
 
 field "Image:"          "$IMAGE"
 field "Image ID:"       "$IMAGE_ID"
@@ -123,15 +168,15 @@ field "Status:"         "$STATUS (since $STARTED)"
 field "Restart policy:" "$RESTART"
 
 # Image details
-IMG_CREATED=$($DOCKER_CMD image inspect "$IMAGE" --format '{{.Created}}' 2>/dev/null | cut -c1-10 || echo "N/A")
-IMG_SIZE=$($DOCKER_CMD image inspect "$IMAGE" --format '{{.Size}}' 2>/dev/null \
+IMG_CREATED=$(_get $DOCKER_CMD image inspect "$IMAGE" --format '{{.Created}}' | cut -c1-10)
+IMG_SIZE=$($DOCKER_CMD image inspect "$IMAGE" --format '{{.Size}}' \
            | awk '{printf "%.0f MB", $1/1048576}' || echo "N/A")
 field "Image built:"    "$IMG_CREATED"
 field "Image size:"     "$IMG_SIZE"
 
 # Resource limits
-MEM_LIMIT=$($DOCKER_CMD inspect "$CONTAINER" --format '{{.HostConfig.Memory}}' 2>/dev/null || echo "0")
-CPU_LIMIT=$($DOCKER_CMD inspect "$CONTAINER" --format '{{.HostConfig.NanoCpus}}' 2>/dev/null || echo "0")
+MEM_LIMIT=$(_get $DOCKER_CMD inspect "$CONTAINER" --format '{{.HostConfig.Memory}}')
+CPU_LIMIT=$(_get $DOCKER_CMD inspect "$CONTAINER" --format '{{.HostConfig.NanoCpus}}')
 if [[ "${MEM_LIMIT:-0}" != "0" ]]; then
   field "Memory limit:" "$(echo "$MEM_LIMIT" | awk '{printf "%.0f MB", $1/1048576}')"
 else
@@ -147,8 +192,7 @@ fi
 echo ""
 echo "  Ports:"
 PORTS=$($DOCKER_CMD inspect "$CONTAINER" \
-  --format '{{range $p,$c := .NetworkSettings.Ports}}{{if $c}}    {{$p}} → {{(index $c 0).HostIp}}:{{(index $c 0).HostPort}}{{"\n"}}{{end}}{{end}}' \
-  2>/dev/null)
+  --format '{{range $p,$c := .NetworkSettings.Ports}}{{if $c}}    {{$p}} → {{(index $c 0).HostIp}}:{{(index $c 0).HostPort}}{{"\n"}}{{end}}{{end}}')
 [[ -n "$PORTS" ]] && echo "$PORTS" || echo "    (none exposed)"
 
 # Networks
@@ -156,18 +200,18 @@ echo ""
 echo "  Networks:"
 $DOCKER_CMD inspect "$CONTAINER" \
   --format '{{range $net,$conf := .NetworkSettings.Networks}}    • {{$net}}  IP: {{$conf.IPAddress}}{{"\n"}}{{end}}' \
-  2>/dev/null || echo "    N/A"
+  || echo "    N/A"
 
 # Volumes
 echo ""
 echo "  Mounts:"
 $DOCKER_CMD inspect "$CONTAINER" \
   --format '{{range .Mounts}}    • [{{.Type}}]  {{.Source}} → {{.Destination}}  ({{if .RW}}rw{{else}}ro{{end}}){{"\n"}}{{end}}' \
-  2>/dev/null || echo "    N/A"
+  || echo "    N/A"
 
 # Entrypoint / Cmd
-ENTRYPOINT=$($DOCKER_CMD inspect "$CONTAINER" --format '{{join .Config.Entrypoint " "}}' 2>/dev/null || echo "N/A")
-CMD=$($DOCKER_CMD inspect "$CONTAINER" --format '{{join .Config.Cmd " "}}' 2>/dev/null || echo "N/A")
+ENTRYPOINT=$(_get $DOCKER_CMD inspect "$CONTAINER" --format '{{join .Config.Entrypoint " "}}')
+CMD=$(_get $DOCKER_CMD inspect "$CONTAINER" --format '{{join .Config.Cmd " "}}')
 echo ""
 field "Entrypoint:" "$ENTRYPOINT"
 field "Command:"    "$CMD"
@@ -175,7 +219,7 @@ field "Command:"    "$CMD"
 # Environment variables
 echo ""
 echo "  Environment variables:"
-$DOCKER_CMD inspect "$CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+$DOCKER_CMD inspect "$CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' \
   | while IFS= read -r line; do
       [[ -z "$line" ]] && continue
       echo "    $(mask "$line")"
@@ -185,14 +229,14 @@ $DOCKER_CMD inspect "$CONTAINER" --format '{{range .Config.Env}}{{println .}}{{e
 section "DOCKER COMPOSE PROJECT"
 # ════════════════════════════════════════════════════════════════════════════════
 
-COMPOSE_PROJECT=$($DOCKER_CMD inspect "$CONTAINER" \
-  --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>/dev/null || echo "")
-COMPOSE_SERVICE=$($DOCKER_CMD inspect "$CONTAINER" \
-  --format '{{index .Config.Labels "com.docker.compose.service"}}' 2>/dev/null || echo "")
-COMPOSE_WORK_DIR=$($DOCKER_CMD inspect "$CONTAINER" \
-  --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null || echo "")
-COMPOSE_CONFIG=$($DOCKER_CMD inspect "$CONTAINER" \
-  --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' 2>/dev/null || echo "")
+COMPOSE_PROJECT=$(docker inspect "$CONTAINER" \
+  --format '{{index .Config.Labels "com.docker.compose.project"}}' || echo "")
+COMPOSE_SERVICE=$(docker inspect "$CONTAINER" \
+  --format '{{index .Config.Labels "com.docker.compose.service"}}' || echo "")
+COMPOSE_WORK_DIR=$(docker inspect "$CONTAINER" \
+  --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' || echo "")
+COMPOSE_CONFIG=$(docker inspect "$CONTAINER" \
+  --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' || echo "")
 
 field "Project:"      "${COMPOSE_PROJECT:-N/A (not managed by Compose)}"
 field "Service:"      "${COMPOSE_SERVICE:-N/A}"
@@ -221,7 +265,7 @@ if [[ -n "$COMPOSE_PROJECT" ]]; then
   echo "  All containers in project '${COMPOSE_PROJECT}':"
   $DOCKER_CMD ps -a \
     --filter "label=com.docker.compose.project=${COMPOSE_PROJECT}" \
-    --format '    • {{.Names}}  image: {{.Image}}  status: {{.Status}}' 2>/dev/null
+    --format '    • {{.Names}}  image: {{.Image}}  status: {{.Status}}'
 fi
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -251,8 +295,7 @@ section "ADDON REPOSITORIES"
 
 # Collect all bind-mount sources (host paths)
 BIND_PATHS=$($DOCKER_CMD inspect "$CONTAINER" \
-  --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' \
-  2>/dev/null)
+  --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}')
 
 if [[ -z "$BIND_PATHS" ]]; then
   warn "No bind-mount volumes found — addon repos are not accessible from the host."
@@ -300,7 +343,7 @@ section "DATABASE"
 
 # Extract DB connection info from container env
 _env() {
-  $DOCKER_CMD inspect "$CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+  $DOCKER_CMD inspect "$CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' \
     | grep -E "^$1=" | head -1 | cut -d= -f2-
 }
 DB_HOST=$(_env HOST); DB_HOST=${DB_HOST:-$(_env DB_HOST)}; DB_HOST=${DB_HOST:-"db"}
@@ -325,8 +368,8 @@ else
 fi
 
 if [[ -n "$PG_CONTAINER" ]]; then
-  PG_IMAGE=$($DOCKER_CMD inspect "$PG_CONTAINER" --format '{{.Config.Image}}' 2>/dev/null || echo "N/A")
-  PG_STATUS=$($DOCKER_CMD inspect "$PG_CONTAINER" --format '{{.State.Status}}' 2>/dev/null || echo "N/A")
+  PG_IMAGE=$(_get $DOCKER_CMD inspect "$PG_CONTAINER" --format '{{.Config.Image}}')
+  PG_STATUS=$(_get $DOCKER_CMD inspect "$PG_CONTAINER" --format '{{.State.Status}}')
   PG_VER=$($DOCKER_CMD exec "$PG_CONTAINER" psql --version 2>/dev/null | head -1 || echo "N/A")
 
   echo ""
@@ -338,7 +381,7 @@ if [[ -n "$PG_CONTAINER" ]]; then
   echo "  PG volumes:"
   $DOCKER_CMD inspect "$PG_CONTAINER" \
     --format '{{range .Mounts}}    • [{{.Type}}]  {{.Source}} → {{.Destination}}{{"\n"}}{{end}}' \
-    2>/dev/null || echo "    N/A"
+    || echo "    N/A"
 else
   warn "No PostgreSQL container found — DB may be on host or external"
 fi
@@ -361,7 +404,7 @@ PROXY_CONTAINER=""
   PROXY_CONTAINER=$(_find_proxy "")
 
 if [[ -n "$PROXY_CONTAINER" ]]; then
-  PROXY_IMAGE=$($DOCKER_CMD inspect "$PROXY_CONTAINER" --format '{{.Config.Image}}' 2>/dev/null || echo "N/A")
+  PROXY_IMAGE=$(_get $DOCKER_CMD inspect "$PROXY_CONTAINER" --format '{{.Config.Image}}')
   field "Proxy container:" "$PROXY_CONTAINER"
   field "Proxy image:"     "$PROXY_IMAGE"
 
@@ -370,14 +413,14 @@ if [[ -n "$PROXY_CONTAINER" ]]; then
     echo ""
     echo "  Traefik labels on Odoo container:"
     $DOCKER_CMD inspect "$CONTAINER" \
-      --format '{{range $k,$v := .Config.Labels}}{{$k}}={{$v}}{{"\n"}}{{end}}' 2>/dev/null \
+      --format '{{range $k,$v := .Config.Labels}}{{$k}}={{$v}}{{"\n"}}{{end}}' \
       | grep "^traefik" | indent || echo "    (none)"
 
     echo ""
     echo "  Traefik volumes (for ACME/config):"
     $DOCKER_CMD inspect "$PROXY_CONTAINER" \
       --format '{{range .Mounts}}    • [{{.Type}}]  {{.Source}} → {{.Destination}}{{"\n"}}{{end}}' \
-      2>/dev/null || echo "    N/A"
+      || echo "    N/A"
 
   # Nginx: show vhost config
   elif echo "$PROXY_IMAGE" | grep -qi nginx; then
